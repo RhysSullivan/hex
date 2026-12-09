@@ -61,7 +61,7 @@ fn strip_dangling_period(previous: &mut String, next: &str) {
 /// bracket). Decoded without the words after it, a clause that only sounds
 /// complete on its own ("whether the backup finished") often gains one, and
 /// text alone cannot tell it from a real question, so release decodes the
-/// whole clip instead of joining at such a seam.
+/// chunk again with the words after it instead of joining at such a seam.
 pub(crate) fn asks_at_seam(piece: &str) -> bool {
     piece
         .trim_end()
