@@ -15,6 +15,7 @@
 //! keeps the chunks only when every one heard exactly the capture's final
 //! terms; a read that landed after a chunk sealed decodes the whole clip.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -183,7 +184,7 @@ impl PauseChunks {
         (self.submitted > 0).then(|| PauseChunkFinish {
             session: self.id,
             sealed_end: self.sealed_end,
-            model: self.selection.model,
+            selection: self.selection.clone(),
             cancel: self.cancel.clone(),
             screen_terms: self.heard.take().unwrap_or_default(),
         })
@@ -229,7 +230,9 @@ pub(crate) struct PreEncodeChunk {
 pub(crate) struct PauseChunkFinish {
     pub(super) session: u64,
     pub(super) sealed_end: usize,
-    model: crate::transcription::models::TranscriptionModelId,
+    /// The model the chunks were decoded with, which decodes a question seam
+    /// again at release.
+    selection: TranscriptionSelection,
     pub(super) cancel: CancelToken,
     /// Labs › Words on screen's terms the chunks were decoded with, so a join
     /// keeps a term's capital.
@@ -240,8 +243,16 @@ pub(crate) struct PauseChunkFinish {
 pub(super) struct ChunkCache {
     session: u64,
     covered_samples: usize,
-    texts: Vec<String>,
+    pieces: Vec<ChunkPiece>,
     failed: bool,
+}
+
+/// One pre-encoded chunk's transcript and the clip samples it was decoded
+/// from, so release can decode a seam again without the rest of the clip.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ChunkPiece {
+    pub(super) range: Range<usize>,
+    pub(super) text: String,
 }
 
 impl ChunkCache {
@@ -275,7 +286,7 @@ pub(super) fn handle_chunk(
         slot => slot.insert(ChunkCache {
             session: chunk.session,
             covered_samples: 0,
-            texts: Vec::new(),
+            pieces: Vec::new(),
             failed: false,
         }),
     };
@@ -283,6 +294,7 @@ pub(super) fn handle_chunk(
         return;
     }
     let chunk_len = chunk.samples.len();
+    let range = entry.covered_samples..entry.covered_samples + chunk_len;
     let unheard = detector_heard_nothing(&chunk.samples);
     if !worth_decoding(unheard, &chunk.samples) {
         entry.covered_samples += chunk_len;
@@ -295,14 +307,17 @@ pub(super) fn handle_chunk(
             let text = drop_silence_phrase(unheard, text);
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                entry.texts.push(trimmed.to_string());
+                entry.pieces.push(ChunkPiece {
+                    range,
+                    text: trimmed.to_string(),
+                });
             }
             entry.covered_samples += chunk_len;
             tracing::debug!(
                 session = chunk.session,
                 chunk_ms = chunk_len / 16,
                 decode_ms = started.elapsed().as_millis(),
-                chunks = entry.texts.len(),
+                chunks = entry.pieces.len(),
                 "pre-encoded dictation pause chunk"
             );
         }
@@ -320,13 +335,13 @@ pub(super) fn handle_chunk(
     }
 }
 
-/// Claims the cached prefix texts when they cover `0..finish.sealed_end`
+/// Claims the cached prefix pieces when they cover `0..finish.sealed_end`
 /// contiguously and without error.
 pub(super) fn take_usable(
     cache: &mut Option<ChunkCache>,
     finish: &PauseChunkFinish,
     clip_len: usize,
-) -> Result<Vec<String>, &'static str> {
+) -> Result<Vec<ChunkPiece>, &'static str> {
     let cached = cache.take();
     if finish.sealed_end > clip_len {
         return Err("sealed chunks exceeded the clip's end");
@@ -340,7 +355,7 @@ pub(super) fn take_usable(
     if entry.covered_samples != finish.sealed_end {
         return Err("pre-encoded pause chunks did not cover the sealed prefix");
     }
-    Ok(entry.texts)
+    Ok(entry.pieces)
 }
 
 /// Whether a pause chunk or the tail after the last one goes to the decoder.
@@ -441,21 +456,69 @@ pub(super) fn join_transcripts(prefix: Vec<String>, tail: &str, terms: &[String]
     crate::transcription::cjk_spacing::join_pieces(pieces.iter().map(String::as_str))
 }
 
-/// Whether any piece other than the dictation's last ends in a question
-/// mark. Each chunk is punctuated without the words after it, so a clause cut
-/// at a pause often gains a `?` that splits one sentence ("whether the backup
-/// finished? And then send me the log"); only a decode of the whole clip
-/// punctuates such a seam as one pass would. `tail_follows` is whether a
-/// decoded tail comes after the last prefix chunk.
-fn asks_before_a_seam(prefix: &[String], tail_follows: bool) -> bool {
-    let seams = if tail_follows {
-        prefix.len()
-    } else {
-        prefix.len().saturating_sub(1)
+/// The prefix once every seam after a question mark has been decoded again.
+pub(super) struct Mended {
+    pub(super) prefix: Vec<String>,
+    /// Where the tail now starts: before the pieces that ask up to it.
+    pub(super) tail_start: usize,
+    /// Seams decoded again, the tail's included.
+    pub(super) seams: usize,
+}
+
+/// Decodes every seam that follows a question mark again, with the words
+/// after it. Each chunk is punctuated without those words, so a clause cut at
+/// a pause often gains a `?` that splits one sentence ("whether the backup
+/// finished? And then send me the log"), and text alone cannot tell it from a
+/// real question. A run of pieces that each ask before the next is decoded
+/// again as one clip through the first piece that does not ask, which
+/// punctuates its seams as one pass over the whole clip would, while the rest
+/// of the prefix keeps its pre-encoded text: a long dictation with a question
+/// in it decodes a few pieces at release, not every minute of it. Runs are
+/// planned on the pre-encoded text and never overlap, so each piece is decoded
+/// again at most once. A run that still asks before a decoded tail
+/// (`tail_follows`) joins the tail instead: the tail's start moves back to the
+/// run's, and the tail's own decode hears it. Without a decoded tail the
+/// dictation's last words may end in a real question and keep their mark. A
+/// failed or empty decode fails the mend, and release decodes the full clip.
+pub(super) fn mend_question_seams(
+    pieces: Vec<ChunkPiece>,
+    tail_start: usize,
+    tail_follows: bool,
+    mut decode: impl FnMut(Range<usize>) -> Result<String, String>,
+) -> Result<Mended, String> {
+    let asks = |piece: &ChunkPiece| super::pause_casing::asks_at_seam(&piece.text);
+    let mut mended = Mended {
+        prefix: Vec::with_capacity(pieces.len()),
+        tail_start,
+        seams: 0,
     };
-    prefix[..seams]
-        .iter()
-        .any(|piece| super::pause_casing::asks_at_seam(piece))
+    let mut pieces = pieces.into_iter();
+    while let Some(first) = pieces.next() {
+        let mut range = first.range.clone();
+        let mut asking = asks(&first);
+        let mut joined = 0;
+        while asking && let Some(next) = pieces.next() {
+            range.end = next.range.end;
+            asking = asks(&next);
+            joined += 1;
+        }
+        mended.seams += joined;
+        if asking && tail_follows {
+            mended.seams += 1;
+            mended.tail_start = range.start;
+            break;
+        }
+        if joined == 0 {
+            mended.prefix.push(first.text);
+            continue;
+        }
+        let text = decode(range)?.trim().to_string();
+        if text.is_empty() {
+            return Err("a question seam decoded to no text".into());
+        }
+        mended.prefix.push(text);
+    }
+    Ok(mended)
 }
 
 #[cfg(target_os = "macos")]
@@ -519,7 +582,7 @@ impl Worker {
         let mut terms = finish.screen_terms.clone();
         terms.extend(crate::dictation::vocabulary::terms());
         let prefix = match take_usable(&mut self.chunk_cache, &finish, clip.len()) {
-            Ok(texts) => texts,
+            Ok(pieces) => pieces,
             Err(reason) => {
                 tracing::info!(
                     session = finish.session,
@@ -530,21 +593,70 @@ impl Worker {
                 return;
             }
         };
-        let tail = clip[finish.sealed_end..].to_vec();
+        let sealed_tail = &clip[finish.sealed_end..];
+        let sealed_unheard = !sealed_tail.is_empty() && detector_heard_nothing(sealed_tail);
+        let decoded_tail = !sealed_tail.is_empty() && worth_decoding(sealed_unheard, sealed_tail);
+        self.running.enter(&job.cancel);
+        let mended = {
+            let (slot, held_state, selection) = (&mut self.slot, &self.held, &finish.selection);
+            let (clip, cancel) = (&clip, &job.cancel);
+            let screen_terms = &finish.screen_terms;
+            mend_question_seams(prefix, finish.sealed_end, decoded_tail, |range| {
+                if cancel.is_cancelled() {
+                    return Err("transcription was abandoned".into());
+                }
+                let samples = trim_leading_silence(trim_trailing_silence(clip[range].to_vec()));
+                let model = super::reload_if_parked(slot, held_state)
+                    .ok_or("the speech model could not be reloaded")?;
+                let model = held(model, selection).ok_or("the speech model changed")?;
+                // The seam hears the terms its chunks and the tail hear.
+                crate::dictation::vocabulary::for_capture(screen_terms, || {
+                    crate::transcription::gguf_session::with_job_cancel(cancel, || {
+                        transcribe_dictation_chunk(model, samples)
+                    })
+                })
+            })
+        };
+        let Mended {
+            prefix,
+            tail_start,
+            seams,
+        } = match mended {
+            Ok(mended) => mended,
+            Err(_) if job.cancel.is_cancelled() => {
+                job.finish(Err("transcription was abandoned".into()));
+                return;
+            }
+            Err(reason) => {
+                tracing::info!(
+                    session = finish.session,
+                    %reason,
+                    "a question seam could not be decoded again; transcribing the full clip"
+                );
+                self.offline(clip, offline, Source::Offline, started, job);
+                return;
+            }
+        };
         let chunks = prefix.len();
-        let tail_ms = tail.len() / 16;
-        let unheard = !tail.is_empty() && detector_heard_nothing(&tail);
-        let tail_skipped = tail.is_empty() || !worth_decoding(unheard, &tail);
-        if asks_before_a_seam(&prefix, !tail_skipped) {
+        if seams > 0 {
             // Counts only: the transcript is never logged.
             tracing::info!(
                 session = finish.session,
                 chunks,
-                "a pause chunk ended in a question mark; transcribing the full clip"
+                seams,
+                "decoded the pause chunks around a question mark again"
             );
-            self.offline(clip, offline, Source::Offline, started, job);
-            return;
         }
+        let tail = clip[tail_start..].to_vec();
+        let tail_ms = tail.len() / 16;
+        // A tail moved back over pieces that asked holds their speech.
+        let moved = tail_start != finish.sealed_end;
+        let unheard = if moved {
+            detector_heard_nothing(&tail)
+        } else {
+            sealed_unheard
+        };
+        let tail_skipped = !moved && !decoded_tail;
         if tail_skipped {
             let text = join_transcripts(prefix, "", &terms);
             let finish_ms = started.elapsed().as_millis() as u64;
@@ -556,14 +668,13 @@ impl Worker {
                 "finished chunked dictation"
             );
             job.finish(Ok(Transcribed {
-                model: Some(finish.model),
+                model: Some(finish.selection.model),
                 text,
                 source: Source::Chunked,
                 finish_ms,
             }));
             return;
         }
-        self.running.enter(&job.cancel);
         let Some(model) = self.model() else {
             let reason = match self.slot.reload_error() {
                 Some(error) => format!("the speech model could not be reloaded: {error}"),
@@ -776,20 +887,162 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_question_mark_before_a_seam_decodes_the_whole_clip() {
-        fn pieces(texts: &[&str]) -> Vec<String> {
-            texts.iter().map(|text| text.to_string()).collect()
+    fn piece(range: Range<usize>, text: &str) -> ChunkPiece {
+        ChunkPiece {
+            range,
+            text: text.into(),
         }
-        let asked = pieces(&["Can you check whether the backup finished?"]);
-        assert!(asks_before_a_seam(&asked, true));
-        // The dictation's own last piece may end in a real question.
-        assert!(!asks_before_a_seam(&asked, false));
-        let middle = pieces(&["make exports faster?", "for files like this."]);
-        assert!(asks_before_a_seam(&middle, false));
-        let plain = pieces(&["we should probably do", "onboarding audits."]);
-        assert!(!asks_before_a_seam(&plain, true));
-        assert!(!asks_before_a_seam(&[], true));
+    }
+
+    fn texts(pieces: Vec<ChunkPiece>) -> Vec<String> {
+        pieces.into_iter().map(|piece| piece.text).collect()
+    }
+
+    /// Mends `pieces` before a tail at 300, recording each range decoded
+    /// again as (start, end) and answering it from `decoded`, in order.
+    fn mend(
+        pieces: Vec<ChunkPiece>,
+        tail_follows: bool,
+        decoded: &[&str],
+    ) -> (Result<Mended, String>, Vec<(usize, usize)>) {
+        let mut asked = Vec::new();
+        let mut answers = decoded.iter();
+        let mended = mend_question_seams(pieces, 300, tail_follows, |range| {
+            asked.push((range.start, range.end));
+            answers
+                .next()
+                .map(|text| text.to_string())
+                .ok_or_else(|| "no decode".to_string())
+        });
+        (mended, asked)
+    }
+
+    #[test]
+    fn a_question_mark_before_a_seam_decodes_only_that_seam_again() {
+        let pieces = vec![
+            piece(0..100, "We shipped the importer."),
+            piece(100..200, "Can you check whether the backup finished?"),
+            piece(200..300, "And then send me the log."),
+        ];
+        let (mended, asked) = mend(
+            pieces,
+            true,
+            &["Can you check whether the backup finished and then send me the log."],
+        );
+        let mended = mended.expect("mended");
+        assert_eq!(asked, vec![(100, 300)]);
+        assert_eq!(
+            mended.prefix,
+            [
+                "We shipped the importer.",
+                "Can you check whether the backup finished and then send me the log."
+            ]
+        );
+        assert_eq!((mended.tail_start, mended.seams), (300, 1));
+    }
+
+    #[test]
+    fn consecutive_questions_decode_again_once_as_one_run() {
+        // Real questions in a row, each cut at its pause: one decode through
+        // the first piece that does not ask, never a growing window.
+        let pieces = vec![
+            piece(0..60, "Is the backup done?"),
+            piece(60..120, "Did the importer ship?"),
+            piece(120..180, "Who owns the rollout?"),
+            piece(180..240, "Tell me by lunch."),
+            piece(240..300, "Thanks."),
+        ];
+        let (mended, asked) = mend(
+            pieces,
+            true,
+            &["Is the backup done? Did the importer ship? Who owns the rollout? Tell me by lunch."],
+        );
+        let mended = mended.expect("mended");
+        assert_eq!(asked, vec![(0, 240)]);
+        assert_eq!(
+            mended.prefix,
+            [
+                "Is the backup done? Did the importer ship? Who owns the rollout? Tell me by lunch.",
+                "Thanks."
+            ]
+        );
+        assert_eq!((mended.tail_start, mended.seams), (300, 3));
+    }
+
+    #[test]
+    fn pieces_that_ask_up_to_the_tail_join_the_tail_decode() {
+        let pieces = vec![
+            piece(0..100, "We shipped the importer."),
+            piece(120..200, "Is the backup done?"),
+            piece(200..260, "Did it finish?"),
+        ];
+        let (mended, asked) = mend(pieces.clone(), true, &[]);
+        let mended = mended.expect("mended");
+        assert!(asked.is_empty());
+        assert_eq!(mended.prefix, ["We shipped the importer."]);
+        assert_eq!((mended.tail_start, mended.seams), (120, 2));
+
+        // Without a decoded tail the last piece ends the dictation, where a
+        // question is real; only the seam between the two asks.
+        let (mended, asked) = mend(pieces, false, &["Is the backup done? Did it finish?"]);
+        let mended = mended.expect("mended");
+        assert_eq!(asked, vec![(120, 260)]);
+        assert_eq!(
+            mended.prefix,
+            [
+                "We shipped the importer.",
+                "Is the backup done? Did it finish?"
+            ]
+        );
+        assert_eq!((mended.tail_start, mended.seams), (300, 1));
+    }
+
+    #[test]
+    fn a_last_piece_that_asks_without_a_tail_keeps_its_question() {
+        let pieces = vec![
+            piece(0..100, "We shipped the importer."),
+            piece(120..200, "Did the backup finish?"),
+        ];
+        let (mended, asked) = mend(pieces, false, &[]);
+        let mended = mended.expect("mended");
+        assert!(asked.is_empty());
+        assert_eq!(
+            mended.prefix,
+            ["We shipped the importer.", "Did the backup finish?"]
+        );
+        assert_eq!((mended.tail_start, mended.seams), (300, 0));
+    }
+
+    #[test]
+    fn pieces_without_a_question_seam_decode_nothing_again() {
+        let pieces = vec![
+            piece(0..100, "we should probably do"),
+            piece(100..200, "onboarding audits."),
+        ];
+        let (mended, asked) = mend(pieces, true, &[]);
+        let mended = mended.expect("mended");
+        assert!(asked.is_empty());
+        assert_eq!(
+            mended.prefix,
+            ["we should probably do", "onboarding audits."]
+        );
+        assert_eq!((mended.tail_start, mended.seams), (300, 0));
+        let (mended, _) = mend(Vec::new(), true, &[]);
+        assert!(mended.expect("mended").prefix.is_empty());
+    }
+
+    #[test]
+    fn a_failed_or_empty_seam_decode_fails_the_mend() {
+        let pieces = vec![
+            piece(0..100, "make exports faster?"),
+            piece(100..200, "for files like this."),
+        ];
+        let (mended, asked) = mend(pieces.clone(), false, &[]);
+        assert_eq!(asked, vec![(0, 200)]);
+        assert!(mended.is_err());
+        // Decoding two pieces of speech to nothing would drop them.
+        let (mended, _) = mend(pieces, false, &["  "]);
+        assert!(mended.is_err());
     }
 
     #[test]
@@ -856,7 +1109,7 @@ mod tests {
             tail.len(),
             CHUNK_LEAD_IN_SAMPLES + FRAME_SAMPLES / 2 + 1_600 * 16
         );
-        let prefix = take_usable(&mut cache, &finish, audio.len()).expect("usable");
+        let prefix = texts(take_usable(&mut cache, &finish, audio.len()).expect("usable"));
         // Seam repair strips dangling period & fresh-clip capital across 5 s cut.
         assert_eq!(
             join_transcripts(prefix.clone(), "Onboarding audits.", &[]),
@@ -896,7 +1149,12 @@ mod tests {
         assert_eq!(chunks.submitted_chunks(), 2);
         let finish = chunks.into_finish().expect("sealed chunks");
         assert!(finish.sealed_end < audio.len());
-        let prefix = take_usable(&mut cache, &finish, audio.len()).expect("usable");
+        let pieces = take_usable(&mut cache, &finish, audio.len()).expect("usable");
+        // Each piece keeps the clip samples it was decoded from, end to end.
+        assert_eq!(pieces[0].range.start, 0);
+        assert_eq!(pieces[0].range.end, pieces[1].range.start);
+        assert_eq!(pieces[1].range.end, finish.sealed_end);
+        let prefix = texts(pieces);
         assert_eq!(
             join_transcripts(prefix, "Tail sentence.", &[]),
             "Chunk 0. Chunk 1. Tail sentence."
@@ -994,7 +1252,7 @@ mod tests {
         let mut cache = Some(ChunkCache {
             session: 5,
             covered_samples: finish.sealed_end,
-            texts: vec!["Hello.".into()],
+            pieces: vec![piece(0..finish.sealed_end, "Hello.")],
             failed: false,
         });
         assert!(take_usable(&mut cache, &finish, finish.sealed_end - 1).is_err());
@@ -1044,7 +1302,7 @@ mod tests {
         // A model that ignores vocabulary keeps them whatever the terms.
         assert!(chunks.reusable_for(&selection(), &[], false));
         let finish = chunks.into_finish().expect("sealed chunks");
-        let prefix = take_usable(&mut cache, &finish, audio.len()).expect("usable");
+        let prefix = texts(take_usable(&mut cache, &finish, audio.len()).expect("usable"));
         assert_eq!(
             join_transcripts(prefix, "Tail.", &[]),
             "Chunk. Chunk. Tail."
@@ -1136,11 +1394,11 @@ mod tests {
         let mut cache = Some(ChunkCache {
             session: 11,
             covered_samples: second_finish.sealed_end,
-            texts: vec!["Second.".into()],
+            pieces: vec![piece(0..second_finish.sealed_end, "Second.")],
             failed: false,
         });
         assert_eq!(
-            take_usable(&mut cache, &second_finish, audio.len()).unwrap(),
+            texts(take_usable(&mut cache, &second_finish, audio.len()).unwrap()),
             vec!["Second.".to_string()]
         );
     }
@@ -1182,7 +1440,7 @@ mod tests {
         assert_eq!(covered, 12_830 * 16);
         assert_eq!(
             take_usable(&mut cache, &finish, audio.len()).unwrap(),
-            ["A clause"]
+            [piece(0..covered, "A clause")]
         );
         let quiet = vec![0.; 16_000];
         assert_eq!(trim_trailing_silence(quiet.clone()), quiet);
